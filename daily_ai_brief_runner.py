@@ -3360,16 +3360,27 @@ def refresh_github_star_metrics(projects: List[Dict[str, object]], as_of: dateti
         source_delta = _safe_int(project.get("delta7d", 0), 0)
         if source_delta > 0:
             project["externalDelta7d"] = source_delta
+        repo_series = snapshots.setdefault(repo, {})
+        latest_snapshot = 0
+        for _, stars in sorted(repo_series.items(), reverse=True):
+            latest_snapshot = _safe_int(stars, 0)
+            if latest_snapshot > 0:
+                break
         meta = fetch_repo_meta(repo)
         if meta:
-            for key in ("link", "currentStars", "highlights"):
-                if meta.get(key) not in (None, ""):
-                    project[key] = meta[key]
-            if not project.get("description") and meta.get("highlights"):
+            if meta.get("link"):
+                project["link"] = meta["link"]
+            meta_stars = _safe_int(meta.get("currentStars", 0), 0)
+            if meta_stars > 0:
+                project["currentStars"] = meta_stars
+                if meta.get("highlights"):
+                    project["highlights"] = meta["highlights"]
+            if not project.get("description") and meta.get("highlights") and meta_stars > 0:
                 project["description"] = meta.get("highlights", "")
 
-        current_stars = _safe_int(project.get("currentStars", 0), 0)
-        repo_series = snapshots.setdefault(repo, {})
+        current_stars = _safe_int(project.get("currentStars", 0), 0) or latest_snapshot
+        if current_stars > 0:
+            project["currentStars"] = current_stars
         if current_stars > 0:
             repo_series[today_key] = current_stars
         baseline = repo_series.get(baseline_key)
@@ -3670,8 +3681,8 @@ def summarize_hot_topics(report: Dict, history: List[Dict] | None = None) -> Lis
     for item in report.get("aiHighlights", []):
         if not isinstance(item, dict):
             continue
-        add_sample(item.get("title", ""), item.get("link", ""), item.get("source", "AI 信息"), item.get("time", ""))
-        add_sample(item.get("coreIdea", ""), item.get("link", ""), item.get("source", "AI 信息"), item.get("time", ""))
+        add_sample(item.get("title", ""), item.get("link", ""), item.get("source", "AI Blog"), item.get("time", ""))
+        add_sample(item.get("coreIdea", ""), item.get("link", ""), item.get("source", "AI Blog"), item.get("time", ""))
     for block in report.get("focusedSignals", []):
         if not isinstance(block, dict):
             continue
@@ -4755,7 +4766,6 @@ def build_today_report(as_of: datetime | None = None, history: List[Dict] | None
     if not broker_reports:
         broker_reports = []
     llm_model_releases = collect_llm_model_releases(as_of=now)
-    official_model_updates = collect_official_model_release_highlights(as_of=now)
     latest_papers = collect_latest_ai_papers(as_of=now, history=history)
 
     aiHighlights = []
@@ -4763,7 +4773,7 @@ def build_today_report(as_of: datetime | None = None, history: List[Dict] | None
         aiHighlights = []
         merged_signals = []
     else:
-        merged_signals = append_source_link([*official_model_updates, *openai, *anthropic, *infoq, *frontier, *ai_search_updates, *priority_raw])  # 保留统一结构与链接
+        merged_signals = append_source_link([*openai, *anthropic, *infoq, *frontier, *ai_search_updates, *priority_raw])  # AI Blog/Research only; 模型价格留在独立模块
         seen_titles = set()
         for s in merged_signals[:8]:
             if s["title"] in seen_titles:
@@ -4941,7 +4951,7 @@ def format_markdown(report: Dict) -> str:
                 lines.append(f"  - 链接：{link}")
         lines.append("")
 
-    lines.extend(["## AI 信息", "", ""])
+    lines.extend(["## AI Blog", "", ""])
     for item in report.get("aiHighlights", []):
         lines.extend(
             [
@@ -5067,7 +5077,7 @@ def format_html(report: Dict) -> str:
         )
     if not ai_html:
         ai_html.append(
-            "<section class='card'><h3>AI 信息</h3><p>本次抓取为空，请稍后重试。</p></section>"
+            "<section class='card'><h3>AI Blog</h3><p>本次抓取为空，请稍后重试。</p></section>"
         )
 
     topic_list = [f"<li>{escape(str(x.get('term', '')))}（{escape(str(x.get('count', 0)))}）</li>" for x in report.get("topicSummary", [])]
@@ -5489,7 +5499,7 @@ def format_html(report: Dict) -> str:
         )
     if ai_html:
         sections.append(
-            "<section class='card'><h2 class='main-title'>AI 信息</h2>"
+            "<section class='card'><h2 class='main-title'>AI Blog</h2>"
             f"{''.join(ai_html)}</section>"
         )
     if skill_html:
@@ -5812,7 +5822,7 @@ def format_markdown(report: Dict) -> str:
         lines.append("")
 
     if ai_highlights:
-        lines.extend(["## AI 信息", ""])
+        lines.extend(["## AI Blog", ""])
         for item in ai_highlights:
             title = item.get("title", "")
             if not title:
