@@ -118,6 +118,7 @@ MAX_RECORDS = 14
 REPORT_FILE_RETENTION_DAYS = 30
 GITHUB_STAR_SNAPSHOT_RETENTION_DAYS = 35
 GITHUB_DEEP_DIVE_COOLDOWN_DAYS = 7
+AI_RADAR_STATE_FILE = Path(__file__).with_name("ai_radar_state.json")
 RELATED_WINDOW_DAYS = 7
 DAILY_AI_BRIEF_CATCHUP_DAYS = max(1, _read_int_env("DAILY_AI_BRIEF_CATCHUP_DAYS", "BACKFILL_DAYS", default=3))
 DAILY_AI_BRIEF_MAX_RUNTIME_SECONDS = max(
@@ -129,9 +130,12 @@ DAILY_AI_BRIEF_MAX_RUNTIME_SECONDS = max(
     ),
 )
 SOURCE_URLS = {
-    "openai_rss": "https://openai.com/feed/",
+    "openai_news": "https://openai.com/zh-Hant-HK/news/",
     "openai_news_rss": "https://openai.com/news/rss.xml",
     "openai_blog_rss": "https://openai.com/blog/rss.xml",
+    "openai_rss": "https://openai.com/feed/",
+    "claude_resources": "https://claude.com/resources",
+    "anthropic_news": "https://www.anthropic.com/news",
     "anthropic_managed_agents": "https://www.anthropic.com/engineering/managed-agents",
     "anthropic_rss": "https://www.anthropic.com/rss.xml",
     "agui_repo": "https://api.github.com/repos/ag-ui-protocol/ag-ui",
@@ -1223,6 +1227,11 @@ FEISHU_AGENT_BIN = _read_env_first(
     default="/Users/jiubao/Desktop/codex_workplace/feishu-deepagent/.venv/bin/feishu-agent",
 )
 FEISHU_TIMEOUT_SECONDS = max(5, _read_int_env("DAILY_AI_BRIEF_FEISHU_TIMEOUT_SECONDS", default=45))
+AI_RADAR_PUBLIC_URL = _read_env_first(
+    "DAILY_AI_RADAR_PUBLIC_URL",
+    "AI_RADAR_PUBLIC_URL",
+    default="https://ai-radar-orbital.kalindaltt229285.chatgpt.site",
+)
 
 SKILL_CATEGORIES = {
     "ai_engineering": {
@@ -1312,10 +1321,70 @@ FOCUSED_FIELDS = {
 }
 
 
+BROWSER_USER_AGENT = (
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
+_HTTP_TLS_CONTEXT_CACHE: ssl.SSLContext | None = None
+_SYSTEM_PROXIES_CACHE: List[str] | None = None
+
+
+def _get_http_tls_context() -> ssl.SSLContext:
+    global _HTTP_TLS_CONTEXT_CACHE
+    if _HTTP_TLS_CONTEXT_CACHE is not None:
+        return _HTTP_TLS_CONTEXT_CACHE
+    candidates = [
+        os.getenv("DAILY_AI_BRIEF_SMTP_CA_FILE", "").strip(),
+        os.getenv("SSL_CERT_FILE", "").strip(),
+        "/etc/ssl/cert.pem",
+        ssl.get_default_verify_paths().cafile or "",
+    ]
+    for candidate in candidates:
+        if candidate and Path(candidate).exists():
+            try:
+                _HTTP_TLS_CONTEXT_CACHE = ssl.create_default_context(cafile=str(candidate))
+                return _HTTP_TLS_CONTEXT_CACHE
+            except Exception:
+                continue
+    _HTTP_TLS_CONTEXT_CACHE = ssl.create_default_context()
+    return _HTTP_TLS_CONTEXT_CACHE
+
+
+def _detect_system_proxies() -> List[str]:
+    global _SYSTEM_PROXIES_CACHE
+    if _SYSTEM_PROXIES_CACHE is not None:
+        return _SYSTEM_PROXIES_CACHE
+    proxies: List[str] = []
+    for key in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"):
+        val = os.getenv(key, "").strip()
+        if val and val not in proxies:
+            proxies.append(val)
+    if not proxies:
+        try:
+            proc = subprocess.run(["scutil", "--proxy"], capture_output=True, text=True, timeout=3, check=False)
+            out = proc.stdout or ""
+            http_en = re.search(r"HTTPSEnable\s*:\s*1", out) or re.search(r"HTTPEnable\s*:\s*1", out)
+            http_host = re.search(r"HTTPSProxy\s*:\s*(\S+)", out) or re.search(r"HTTPProxy\s*:\s*(\S+)", out)
+            http_port = re.search(r"HTTPSPort\s*:\s*(\d+)", out) or re.search(r"HTTPPort\s*:\s*(\d+)", out)
+            if http_en and http_host and http_port:
+                proxies.append(f"http://{http_host.group(1)}:{http_port.group(1)}")
+            socks_en = re.search(r"SOCKSEnable\s*:\s*1", out)
+            socks_host = re.search(r"SOCKSProxy\s*:\s*(\S+)", out)
+            socks_port = re.search(r"SOCKSPort\s*:\s*(\d+)", out)
+            if socks_en and socks_host and socks_port:
+                socks_url = f"socks5h://{socks_host.group(1)}:{socks_port.group(1)}"
+                if socks_url not in proxies:
+                    proxies.append(socks_url)
+        except Exception:
+            pass
+    _SYSTEM_PROXIES_CACHE = proxies
+    return proxies
+
+
 def fetch_url(url: str, timeout: int = 12) -> str:
-    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (X11; Linux x86_64)"})
+    req = urllib.request.Request(url, headers={"User-Agent": BROWSER_USER_AGENT})
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with urllib.request.urlopen(req, timeout=timeout, context=_get_http_tls_context()) as resp:
             raw = resp.read()
             content_type = resp.headers.get("Content-Type", "")
             return _decode_response_bytes(raw, content_type)
@@ -1367,26 +1436,42 @@ def _decode_response_bytes(raw: bytes, content_type: str = "") -> str:
 
 
 def _curl_fetch_url(url: str, timeout: int = 12) -> str:
-    effective_timeout = max(1, min(timeout, 4))
-    cmd = [
-        "curl",
-        "-LksS",
-        "--connect-timeout",
-        str(max(1, min(effective_timeout, 3))),
-        "--max-time",
-        str(effective_timeout),
-        "-A",
-        "Mozilla/5.0 (X11; Linux x86_64)",
-        url,
-    ]
-    try:
-        completed = subprocess.run(cmd, capture_output=True, timeout=effective_timeout + 1, check=False)
-    except Exception as exc:
-        return f"__ERROR__:{exc}"
-    if completed.returncode != 0:
+    effective_timeout = max(4, min(timeout, 18))
+    connect_timeout = max(2, min(effective_timeout, 8))
+    proxies = _detect_system_proxies()
+    # Inherited HTTPS_PROXY HTTP CONNECT on local proxies can sporadically reset
+    # LibreSSL/OpenSSL handshakes; try explicit direct (--noproxy '*') first,
+    # then fall back through detected HTTP/SOCKS5h proxies with --http1.1.
+    attempts: List[List[str]] = [["--http1.1", "--noproxy", "*"]]
+    for proxy_url in proxies[:2]:
+        attempts.append(["--http1.1", "-x", proxy_url])
+
+    last_err = ""
+    for extra_args in attempts:
+        cmd = [
+            "curl",
+            "-LksS",
+            "--connect-timeout",
+            str(connect_timeout),
+            "--max-time",
+            str(effective_timeout),
+            "-A",
+            BROWSER_USER_AGENT,
+            *extra_args,
+            url,
+        ]
+        try:
+            completed = subprocess.run(cmd, capture_output=True, timeout=effective_timeout + 3, check=False)
+        except Exception as exc:
+            last_err = f"__ERROR__:{exc}"
+            continue
+        if completed.returncode == 0 and completed.stdout:
+            return _decode_response_bytes(completed.stdout)
         err = completed.stderr.decode("utf-8", errors="ignore").strip()
-        return f"__ERROR__:curl_exit_{completed.returncode}:{err}"
-    return _decode_response_bytes(completed.stdout)
+        last_err = f"__ERROR__:curl_exit_{completed.returncode}:{err}"
+        if completed.returncode not in (7, 28, 35, 52, 56):
+            break
+    return last_err or "__ERROR__:curl_failed"
 
 
 def _post_json(url: str, payload: Dict[str, object], headers: Dict[str, str] | None = None) -> str:
@@ -2576,26 +2661,284 @@ def collect_ai_search_updates_with_enhancement() -> List[Dict[str, object]]:
     )
 
 
+def _parse_en_date_str(text: str) -> str:
+    m = re.search(
+        r"\b(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)[a-z]*\.?\s+(\d{1,2}),\s*(\d{4})\b",
+        text or "",
+        flags=re.I,
+    )
+    if not m:
+        return ""
+    months = {
+        "jan": 1, "feb": 2, "mar": 3, "apr": 4, "may": 5, "jun": 6,
+        "jul": 7, "aug": 8, "sep": 9, "sept": 9, "oct": 10, "nov": 11, "dec": 12,
+    }
+    mon = months.get(m.group(1).lower()[:4], months.get(m.group(1).lower()[:3], 0))
+    if not mon:
+        return ""
+    try:
+        return date(int(m.group(3)), mon, int(m.group(2))).isoformat()
+    except Exception:
+        return ""
+
+
+def _parse_zh_date_str(text: str) -> str:
+    m = re.search(r"(\d{4})\s*年\s*(\d{1,2})\s*月\s*(\d{1,2})\s*日", text or "")
+    if not m:
+        return ""
+    try:
+        return date(int(m.group(1)), int(m.group(2)), int(m.group(3))).isoformat()
+    except Exception:
+        return ""
+
+
+def _strip_html_spaced(html_text: str) -> str:
+    return re.sub(r"\s+", " ", unescape(re.sub(r"<[^>]+>", " ", html_text or ""))).strip()
+
+
+def collect_openai_news_top3(limit: int = 3) -> List[Dict[str, str]]:
+    """Fetch latest articles directly from https://openai.com/zh-Hant-HK/news/ (with unfiltered RSS fallback)."""
+    source_url = SOURCE_URLS["openai_news"]
+    html_text = fetch_url(source_url, timeout=16)
+    items: List[Dict[str, str]] = []
+    seen_links: set[str] = set()
+    category_pat = re.compile(
+        r"\s*(研究|工程|發佈|发布|產品|产品|公司|安全|智能時代|智能时代|全球事務|全球事务)\s*\d{4}\s*年\s*\d{1,2}\s*月\s*\d{1,2}\s*日.*$"
+    )
+    date_tail_pat = re.compile(r"\s*\d{4}\s*年\s*\d{1,2}\s*月\s*\d{1,2}\s*日.*$")
+
+    if html_text and not html_text.startswith("__ERROR__"):
+        parsed_rows: List[tuple[str, int, Dict[str, str]]] = []
+        for idx, m in enumerate(re.finditer(r'<a[^>]+href=["\']([^"\']+)["\'][^>]*>(.*?)</a>', html_text, flags=re.I | re.S)):
+            href = unescape(m.group(1)).strip()
+            if "/index/" not in href or href.rstrip("/").endswith("/research/index"):
+                continue
+            full_link = urljoin("https://openai.com/", href)
+            norm_link = full_link.rstrip("/")
+            if norm_link in seen_links:
+                continue
+            raw_text = _strip_html_spaced(m.group(2))
+            if not raw_text or len(raw_text) < 4:
+                continue
+            iso_date = _parse_zh_date_str(raw_text)
+            if not iso_date:
+                continue
+            cat_match = category_pat.search(raw_text)
+            category = cat_match.group(1) if cat_match else "官方动态"
+            title = category_pat.sub("", raw_text).strip()
+            title = date_tail_pat.sub("", title).strip()
+            if not title:
+                continue
+            seen_links.add(norm_link)
+            parsed_rows.append(
+                (
+                    iso_date,
+                    idx,
+                    {
+                        "title": title,
+                        "category": category,
+                        "date": iso_date,
+                        "time": iso_date,
+                        "link": full_link,
+                        "source": "OpenAI 官方新闻",
+                        "summary": f"OpenAI 官方「{category}」栏目最新发布，来源 openai.com/zh-Hant-HK/news/。",
+                    },
+                )
+            )
+        parsed_rows.sort(key=lambda row: (row[0], -row[1]), reverse=True)
+        items = [row[2] for row in parsed_rows[:limit]]
+
+    if len(items) < limit:
+        for rss_item in parse_openai_rss():
+            link = str(rss_item.get("link", "")).strip()
+            norm_link = link.rstrip("/")
+            if not link or norm_link in seen_links:
+                continue
+            seen_links.add(norm_link)
+            pub_raw = str(rss_item.get("time", "")).strip()
+            dt = _parse_time(pub_raw)
+            iso_date = dt.date().isoformat() if dt else pub_raw[:16]
+            items.append(
+                {
+                    "title": str(rss_item.get("title", "")).strip(),
+                    "category": "OpenAI RSS",
+                    "date": iso_date,
+                    "time": pub_raw or iso_date,
+                    "link": link,
+                    "source": "OpenAI 官方新闻",
+                    "summary": str(rss_item.get("raw", "")).strip()[:160],
+                }
+            )
+            if len(items) >= limit:
+                break
+    return items[:limit]
+
+
+def collect_claude_resources_top3(limit: int = 3) -> List[Dict[str, str]]:
+    """Fetch latest articles directly from https://claude.com/resources sorted newest-first."""
+    source_url = SOURCE_URLS["claude_resources"]
+    html_text = fetch_url(source_url, timeout=18)
+    items: List[Dict[str, str]] = []
+    seen_links: set[str] = set()
+    skip_paths = {
+        "/resources/articles",
+        "/resources/webinars",
+        "/resources/guides",
+        "/resources/videos",
+        "/resources/best-practices",
+        "/resources/product-updates",
+    }
+
+    if html_text and not html_text.startswith("__ERROR__"):
+        parsed_rows: List[tuple[str, int, Dict[str, str]]] = []
+        date_pat = re.compile(
+            r"^(Article|Guide|Webinar|Blog|Report|Case Study|Video)?\s*"
+            r"((?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)[a-z]*\.?\s+\d{1,2},\s*\d{4})\s+(.*)$",
+            flags=re.I,
+        )
+        for idx, m in enumerate(re.finditer(r'<a[^>]+href=["\']([^"\']+)["\'][^>]*>(.*?)</a>', html_text, flags=re.I | re.S)):
+            href = unescape(m.group(1)).strip()
+            clean_path = href.split("?")[0].rstrip("/")
+            if clean_path in skip_paths:
+                continue
+            if not any(seg in clean_path for seg in ("/resources/articles/", "/resources/guides/", "/blog/")):
+                continue
+            full_link = urljoin("https://claude.com/", href)
+            norm_link = full_link.split("?")[0].rstrip("/")
+            if norm_link in seen_links:
+                continue
+            inner_html = m.group(2)
+            raw_text = _strip_html_spaced(inner_html)
+            if not raw_text or raw_text.lower() in {"learn more", "see more", "read more"}:
+                continue
+            dm = date_pat.match(raw_text)
+            if not dm:
+                continue
+            kind = (dm.group(1) or "Article").strip()
+            iso_date = _parse_en_date_str(dm.group(2))
+            rest = dm.group(3).strip()
+            if not iso_date or not rest:
+                continue
+            h3_match = re.search(r"<h[234][^>]*>(.*?)</h[234]>", inner_html, flags=re.I | re.S)
+            excerpt_match = re.search(
+                r"<p[^>]*class=[\"'][^\"']*excerpt[^\"']*[\"'][^>]*>(.*?)</p>",
+                inner_html,
+                flags=re.I | re.S,
+            ) or re.search(r"<p[^>]*>(.*?)</p>", inner_html, flags=re.I | re.S)
+            if h3_match:
+                title = _strip_html_spaced(h3_match.group(1))
+                summary_raw = _strip_html_spaced(excerpt_match.group(1)) if excerpt_match else ""
+                if summary_raw.lower().startswith(f"{kind.lower()} "):
+                    summary_raw = ""
+                if len(summary_raw) > 180:
+                    summary = summary_raw[:180].rsplit(" ", 1)[0].rstrip(" ,;:-") + "…"
+                else:
+                    summary = summary_raw
+            else:
+                title = rest
+                summary = ""
+                tag_split = re.split(
+                    r"\s+(?=Claude\s+(?:Enterprise|Code|Platform)|Anthropic\s+|You\s+can\s+|Dictate\s+|A\s+new\s+|Work\s+has\s+)",
+                    rest,
+                    maxsplit=1,
+                )
+                if len(tag_split) == 2 and len(tag_split[0]) >= 12:
+                    title = tag_split[0].strip()
+                    summary = tag_split[1].strip()[:180]
+                elif len(rest) > 96:
+                    title = rest[:96].rsplit(" ", 1)[0].strip()
+                    summary = rest[len(title):].strip()[:180]
+            seen_links.add(norm_link)
+            parsed_rows.append(
+                (
+                    iso_date,
+                    idx,
+                    {
+                        "title": title,
+                        "category": kind,
+                        "date": iso_date,
+                        "time": iso_date,
+                        "link": full_link,
+                        "source": "Claude 官方资源",
+                        "summary": summary or f"Claude 官方 Resources（{kind}）最新发布，来源 claude.com/resources。",
+                    },
+                )
+            )
+        parsed_rows.sort(key=lambda row: (row[0], -row[1]), reverse=True)
+        items = [row[2] for row in parsed_rows[:limit]]
+
+    if len(items) < limit:
+        news_html = fetch_url(SOURCE_URLS["anthropic_news"], timeout=15)
+        if news_html and not news_html.startswith("__ERROR__"):
+            for m in re.finditer(r'<a[^>]+href=["\'](/news/[^"\']+)["\'][^>]*>(.*?)</a>', news_html, flags=re.I | re.S):
+                href = m.group(1).strip()
+                if href.rstrip("/") in {"/news", "/news/announcements"}:
+                    continue
+                full_link = urljoin("https://www.anthropic.com/", href)
+                if full_link.rstrip("/") in seen_links:
+                    continue
+                txt = _strip_html_spaced(m.group(2))
+                if not txt or len(txt) < 12:
+                    continue
+                seen_links.add(full_link.rstrip("/"))
+                iso_date = _parse_en_date_str(txt) or ""
+                items.append(
+                    {
+                        "title": txt[:110],
+                        "category": "Anthropic News",
+                        "date": iso_date,
+                        "time": iso_date,
+                        "link": full_link,
+                        "source": "Claude / Anthropic 官方",
+                        "summary": "来源 anthropic.com/news 兜底补充。",
+                    }
+                )
+                if len(items) >= limit:
+                    break
+    return items[:limit]
+
+
+def collect_official_top_updates(limit: int = 3) -> Dict[str, object]:
+    openai_items = collect_openai_news_top3(limit=limit)
+    claude_items = collect_claude_resources_top3(limit=limit)
+    return {
+        "openai": {
+            "name": "OpenAI 官方最新动态（Top 3）",
+            "sourceLabel": "OpenAI News",
+            "sourceUrl": SOURCE_URLS["openai_news"],
+            "items": openai_items,
+        },
+        "claude": {
+            "name": "Claude 官方最新动态（Top 3）",
+            "sourceLabel": "Claude Resources",
+            "sourceUrl": SOURCE_URLS["claude_resources"],
+            "items": claude_items,
+        },
+    }
+
+
 def parse_openai_rss() -> List[Dict[str, str]]:
-    return parse_rss_feed_signals(
+    return parse_rss_feed_signals_custom(
         url=[
-            SOURCE_URLS["openai_rss"],
             SOURCE_URLS["openai_news_rss"],
             SOURCE_URLS["openai_blog_rss"],
+            SOURCE_URLS["openai_rss"],
         ],
         source_name="OpenAI 官方",
-        keyword_filter=["agent", "codex", "assistant", "responses", "api", "tool", "llm", "agentic", "gpt", "o1", "model"],
+        keyword_filter=None,
+        max_items=12,
     )
 
 
 def parse_anthropic_rss() -> List[Dict[str, str]]:
-    return parse_rss_feed_signals(
+    return parse_rss_feed_signals_custom(
         url=[
             SOURCE_URLS["anthropic_rss"],
             SOURCE_URLS["anthropic_managed_agents"],
         ],
         source_name="Anthropic 官方",
-        keyword_filter=["agent", "agentic", "claude", "tool", "orchestration", "llm", "automation", "news", "model"],
+        keyword_filter=None,
+        max_items=8,
     )
 
 
@@ -2712,17 +3055,26 @@ def collect_top_wechat_gzh() -> List[Dict[str, str]]:
     if text.startswith("__ERROR__"):
         return []
     rows = []
-    table_rows = re.findall(
-        r"<tr[^>]*>\s*<td[^>]*class=['\"]column-1['\"][^>]*>(\d+)</td>\s*"
-        r"<td[^>]*class=['\"]column-2['\"][^>]*>(.*?)</td>\s*"
-        r"<td[^>]*class=['\"]column-3['\"][^>]*>(.*?)</td>\s*"
-        r"<td[^>]*class=['\"]column-4['\"][^>]*>(.*?)</td>\s*"
-        r"<td[^>]*class=['\"]column-5['\"][^>]*>(.*?)</td>\s*"
-        r"<td[^>]*class=['\"]column-6['\"][^>]*>(.*?)</td>\s*"
-        r"<td[^>]*class=['\"]column-7['\"][^>]*>(.*?)</td>\s*"
-        r"<td[^>]*class=['\"]column-8['\"][^>]*>(.*?)</td>\s*"
-        r"<td[^>]*class=['\"]column-9['\"][^>]*>(.*?)</td>",
+    # Support both new Z-BlogPHP <table class="aigcrank-rank"><tbody><tr><td>... and legacy column-1..9 tables
+    table_scope = text
+    table_match = re.search(
+        r"<table[^>]*class=['\"][^'\"]*aigcrank-rank[^'\"]*['\"][^>]*>(.*?)</table>",
         text,
+        flags=re.S | re.I,
+    )
+    if table_match:
+        table_scope = table_match.group(1)
+    table_rows = re.findall(
+        r"<tr[^>]*>\s*<td[^>]*>(\d+)</td>\s*"
+        r"<td[^>]*>(.*?)</td>\s*"
+        r"<td[^>]*>(.*?)</td>\s*"
+        r"<td[^>]*>(.*?)</td>\s*"
+        r"<td[^>]*>(.*?)</td>\s*"
+        r"<td[^>]*>(.*?)</td>\s*"
+        r"<td[^>]*>(.*?)</td>\s*"
+        r"<td[^>]*>(.*?)</td>\s*"
+        r"<td[^>]*>(.*?)</td>",
+        table_scope,
         flags=re.S | re.I,
     )
     for rank, name, wx_id, article_count, publish_count, total_reads, avg_reads, likes, score in table_rows:
@@ -4454,6 +4806,21 @@ def build_feishu_ai_brief(report: Dict[str, object], output_file: str, email_res
         f"- 邮件：已发送给 {', '.join(email_result.get('recipients', []) or [])}",
     ]
 
+    official_top = report.get("officialTopUpdates") or {}
+    if isinstance(official_top, dict):
+        for key, label in (("openai", "OpenAI 官方最新（Top 3）"), ("claude", "Claude 官方最新（Top 3）")):
+            block = official_top.get(key) or {}
+            block_items = [x for x in (block.get("items") or []) if isinstance(x, dict)]
+            if block_items:
+                lines.append("")
+                lines.append(f"**{label}**")
+                for idx, item in enumerate(block_items[:3], 1):
+                    item_title = _trim_text(item.get("title"), 85)
+                    item_date = str(item.get("date") or item.get("time") or "").strip()
+                    link = str(item.get("link", "") or "").strip()
+                    prefix = f"{idx}. [{item_date}] " if item_date else f"{idx}. "
+                    lines.append(f"{prefix}[{item_title}]({link})" if link else f"{prefix}{item_title}")
+
     highlights = [x for x in report.get("aiHighlights", []) if isinstance(x, dict)]
     if highlights:
         lines.append("")
@@ -4727,9 +5094,24 @@ def build_today_report(as_of: datetime | None = None, history: List[Dict] | None
     date_str = now.date().isoformat()
     if history is None:
         history = load_history()
+    official_top_updates = collect_official_top_updates(limit=3)
     openai = parse_openai_rss()
     priority_channels = collect_priority_channel_highlights()
     priority_raw: List[Dict[str, str]] = []
+    for key in ("openai", "claude"):
+        block = official_top_updates.get(key) or {}
+        for article in block.get("items", []):
+            if not isinstance(article, dict):
+                continue
+            priority_raw.append(
+                {
+                    "title": str(article.get("title", "")),
+                    "source": str(article.get("source") or block.get("name") or "官方渠道"),
+                    "link": str(article.get("link", "")),
+                    "time": str(article.get("date") or article.get("time") or ""),
+                    "raw": str(article.get("summary", "")),
+                }
+            )
     for block in priority_channels:
         for article in block.get("items", []):
             if not isinstance(article, dict):
@@ -4744,9 +5126,17 @@ def build_today_report(as_of: datetime | None = None, history: List[Dict] | None
                 }
             )
 
-    anthropic = parse_anthropic_pages()
-    if not anthropic:
-        anthropic = parse_anthropic_rss()
+    anthropic_pages = parse_anthropic_pages()
+    anthropic_rss = parse_anthropic_rss()
+    anthropic: List[Dict[str, str]] = []
+    seen_anthropic_links: set[str] = set()
+    for item in [*anthropic_rss, *anthropic_pages]:
+        norm_link = str(item.get("link", "")).strip().rstrip("/")
+        if norm_link and norm_link in seen_anthropic_links:
+            continue
+        if norm_link:
+            seen_anthropic_links.add(norm_link)
+        anthropic.append(item)
     infoq = parse_infoq_feed()
     frontier = collect_frontier_signals()
     agui = parse_agui_and_gh_stars()
@@ -4834,11 +5224,14 @@ def build_today_report(as_of: datetime | None = None, history: List[Dict] | None
     )
 
     source_set = {s["source"] for s in merged_signals if s.get("source")}
-    source_channels = [
-        "Claude 官方博文",
-        "OpenAI Research",
+    source_channels = []
+    if (official_top_updates.get("openai") or {}).get("items"):
+        source_channels.append("OpenAI 官方新闻")
+    if (official_top_updates.get("claude") or {}).get("items"):
+        source_channels.append("Claude 官方资源")
+    source_channels += [
+        x for x in ["Claude 官方博文", "OpenAI Research"] if any(x == p["source"] for p in priority_channels)
     ]
-    source_channels = [x for x in source_channels if any(x == p["source"] for p in priority_channels)]
     source_channels += [
         x for x in ["OpenAI 官方", "Anthropic 官方", "INFOQ", "Google AI", "DeepMind", "Hugging Face", "Microsoft AI"] if x in source_set
     ]
@@ -4863,6 +5256,7 @@ def build_today_report(as_of: datetime | None = None, history: List[Dict] | None
         "timezone": "Asia/Shanghai",
         "fetched_at": now.isoformat(),
         "source_channels": source_channels,
+        "officialTopUpdates": official_top_updates,
         "priorityChannelHighlights": priority_channels,
         "aiHighlights": aiHighlights,
         "ag_ui": agui,
@@ -4887,7 +5281,17 @@ def build_today_report(as_of: datetime | None = None, history: List[Dict] | None
             "新增重点跟踪 Agent Team、编排产品（含 multi-agent 生态与 multica）与任务编排落地实践。",
         ],
     }
-    return _dedupe_report_content(report)
+    report = _dedupe_report_content(report)
+    try:
+        from ai_radar import build_ai_radar
+
+        report["aiRadar"] = build_ai_radar(report, AI_RADAR_STATE_FILE, REPORT_OUTPUT_DIR)
+        report.pop("aiRadarError", None)
+    except Exception as exc:
+        report["aiRadar"] = {}
+        report["aiRadarError"] = f"{type(exc).__name__}: {exc}"
+        print(f"RADAR_WARNING: {report['aiRadarError']}")
+    return report
 
 
 def format_markdown(report: Dict) -> str:
@@ -5057,6 +5461,7 @@ def format_html(report: Dict) -> str:
     topic_summary = report.get("topicSummary", [])
     focused_blocks = report.get("focusedSignals", [])
     deep_dive = report.get("githubDeepDive")
+    radar = report.get("aiRadar", {}) or {}
 
     priority_blocks = report.get("priorityChannelHighlights", [])
     priority_html = []
@@ -5474,6 +5879,81 @@ def format_html(report: Dict) -> str:
     topic_cards_html = "".join(topic_cards)
 
     sections = []
+    official_top = report.get("officialTopUpdates") or {}
+    if isinstance(official_top, dict) and (official_top.get("openai") or official_top.get("claude")):
+        panel_html_list = []
+        for key, default_label, default_url, badge_cls in (
+            ("openai", "OpenAI News", SOURCE_URLS["openai_news"], "badge-openai"),
+            ("claude", "Claude Resources", SOURCE_URLS["claude_resources"], "badge-claude"),
+        ):
+            block = official_top.get(key) or {}
+            block_url = escape(str(block.get("sourceUrl") or default_url))
+            block_label = escape(str(block.get("sourceLabel") or default_label))
+            block_items = [x for x in (block.get("items") or []) if isinstance(x, dict)]
+            rows_html = []
+            for idx, item in enumerate(block_items[:3], start=1):
+                item_title = escape(str(item.get("title", "")))
+                item_link = escape(str(item.get("link") or block_url))
+                item_date = escape(str(item.get("date") or item.get("time") or "—"))
+                item_cat = escape(str(item.get("category") or "Update"))
+                item_summary = escape(str(item.get("summary") or ""))
+                rows_html.append(
+                    "<li class='official-item'>"
+                    f"<div class='official-idx'>{idx:02d}</div>"
+                    "<div class='official-body'>"
+                    "<div class='official-meta'>"
+                    f"<span class='mono-date'>{item_date}</span>"
+                    f"<span class='tag {badge_cls}'>{item_cat}</span>"
+                    "</div>"
+                    f"<a class='official-title' href='{item_link}' target='_blank' rel='noopener'>{item_title}</a>"
+                    + (f"<p class='official-summary'>{item_summary}</p>" if item_summary else "")
+                    + "</div></li>"
+                )
+            if not rows_html:
+                rows_html.append(
+                    "<li class='official-empty'>本轮未抓取到有效条目，请检查网络或代理连接。</li>"
+                )
+            panel_html_list.append(
+                "<div class='official-panel'>"
+                "<div class='official-panel-head'>"
+                f"<span class='official-panel-name'>{block_label} · 最新 3 篇</span>"
+                f"<a class='official-source-link' href='{block_url}' target='_blank' rel='noopener'>源站 →</a>"
+                "</div>"
+                f"<ol class='official-list'>{''.join(rows_html)}</ol>"
+                "</div>"
+            )
+        sections.append(
+            "<section class='card official-card'>"
+            "<h2 class='main-title'>01 · OpenAI &amp; Claude 官方最新动态</h2>"
+            "<div class='official-grid'>"
+            + "".join(panel_html_list)
+            + "</div></section>"
+        )
+
+    radar_signals = radar.get("topSignals", []) if isinstance(radar, dict) else []
+    if radar_signals:
+        radar_rows = []
+        for idx, item in enumerate(radar_signals, start=1):
+            source_url = escape(str(item.get("sourceUrl", "")))
+            source = f"<a href='{source_url}'>来源</a>" if source_url else escape(str(item.get("sourceLabel", "")))
+            radar_rows.append([
+                escape(str(idx)),
+                escape(str(item.get("title", ""))),
+                escape(str(item.get("signalType", ""))),
+                "首次出现" if item.get("status") == "new" else "持续升温",
+                escape(str(item.get("score", ""))),
+                escape(str(item.get("whyItMatters", ""))),
+                source,
+            ])
+        radar_table = _render_html_table(
+            ["排名", "关键变化", "类型", "状态", "影响分", "为什么重要", "出处"], radar_rows
+        )
+        sections.append(
+            "<section class='card'><h2 class='main-title'>今日 AI 雷达</h2>"
+            f"<p>{escape(str(radar.get('summary', '')))}</p>"
+            f"<p><a class='radar-launch' href='ai_radar_{escape(str(report.get('date', '')))}.html'>进入空间站 AI 雷达全景页 →</a></p>"
+            f"{radar_table}</section>"
+        )
     if deep_dive and isinstance(deep_dive, dict) and deep_dive.get("repo"):
         sections.append(
             "<section class='card'>"
@@ -5568,133 +6048,291 @@ def format_html(report: Dict) -> str:
 <html lang=\"zh-CN\">
 <head>
   <meta charset=\"utf-8\" />
+  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\" />
   <title>{escape(report.get('title', 'AI 研究日报'))}</title>
   <style>
     :root {{
-      --rainbow: linear-gradient(120deg, #ff7eb3, #ffbf7e, #7cf7bf, #79d9ff, #7b9dff, #d88bff);
-      --ink: #1f2937;
+      --bg: #f6f8fa;
+      --surface: #ffffff;
+      --surface-muted: #f1f5f9;
+      --ink: #0f172a;
+      --ink-secondary: #334155;
       --subtle: #64748b;
-      --line: #e2e8f0;
-      --card-bg: #ffffff;
-      --card-border: #dbeafe;
-      --chip: #eef2ff;
-      --chip-active: #dbeafe;
-      --shadow-soft: 0 10px 26px rgba(15, 23, 42, 0.09);
+      --border: #d0d7de;
+      --border-soft: #e2e8f0;
+      --accent: #1d4ed8;
+      --accent-dark: #1e3a8a;
+      --mono: "SFMono-Regular", ui-monospace, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+      --sans: -apple-system, BlinkMacSystemFont, "PingFang SC", "Noto Sans CJK SC", "Microsoft YaHei", "Segoe UI", sans-serif;
     }}
+    * {{ box-sizing: border-box; }}
     body {{
-      font-family: "PingFang SC", "Microsoft YaHei", Arial, sans-serif;
+      font-family: var(--sans);
       margin: 0;
       color: var(--ink);
-      background:
-        radial-gradient(circle at 6% 12%, rgba(255, 211, 231, 0.45), transparent 36%),
-        radial-gradient(circle at 94% 0%, rgba(186, 233, 255, 0.45), transparent 40%),
-        linear-gradient(160deg, #f9fbff 0%, #fff8f0 100%);
-      min-height: 100vh;
+      background: var(--bg);
+      line-height: 1.65;
+      font-size: 14.5px;
+      -webkit-font-smoothing: antialiased;
     }}
     .page {{
       max-width: 1120px;
-      margin: 16px auto 28px;
-      padding: 0 14px 28px;
+      margin: 0 auto;
+      padding: 24px 20px 48px;
     }}
     .hero {{
-      background: linear-gradient(135deg, #7f6cff 0%, #46a8ff 55%, #7ce8a8 100%);
-      color: #fff;
-      border-radius: 14px;
-      padding: 16px 20px;
-      margin-bottom: 14px;
-      box-shadow: var(--shadow-soft);
+      background: var(--ink);
+      color: #f8fafc;
+      border-radius: 6px;
+      border-bottom: 3px solid #2563eb;
+      padding: 22px 26px;
+      margin-bottom: 18px;
+    }}
+    .hero-kicker {{
+      font-family: var(--mono);
+      font-size: 0.72rem;
+      letter-spacing: 0.12em;
+      text-transform: uppercase;
+      color: #93c5fd;
+      margin-bottom: 6px;
     }}
     h1 {{
       margin: 0;
-      letter-spacing: 0.3px;
-      font-size: 1.45rem;
+      letter-spacing: -0.01em;
+      font-size: 1.55rem;
+      font-weight: 600;
+      color: #ffffff;
     }}
     .hero p {{
-      margin: 8px 0 0;
-      color: rgba(255, 255, 255, 0.95);
-      line-height: 1.65;
-    }}
-    h2 {{
-      margin: 24px 0 10px;
-      padding: 6px 10px;
-      border-radius: 10px;
-      display: inline-flex;
-      align-items: center;
-      background: linear-gradient(90deg, rgba(255, 140, 194, 0.2), rgba(124, 218, 255, 0.2), rgba(255, 220, 160, 0.2));
-      color: #1f2a44;
-      font-size: 1.12rem;
+      margin: 10px 0 0;
+      font-family: var(--mono);
+      font-size: 0.78rem;
+      color: #cbd5e1;
+      line-height: 1.7;
     }}
     .content {{
       display: grid;
-      grid-template-columns: 1fr;
-      gap: 12px;
+      grid-template-columns: minmax(0, 1fr);
+      gap: 16px;
     }}
     .card {{
-      position: relative;
-      background: var(--card-bg);
+      background: var(--surface);
+      padding: 18px 22px;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
+      min-width: 0;
+    }}
+    .card .card {{
+      margin: 12px 0 0;
       padding: 14px 16px;
-      border-radius: 14px;
-      border: 1px solid var(--card-border);
-      margin-bottom: 12px;
-      box-shadow: var(--shadow-soft);
-      overflow: hidden;
-      backdrop-filter: blur(0.5px);
+      border-color: var(--border-soft);
+      box-shadow: none;
+      background: #fbfcfd;
     }}
-    .card::before {{
-      content: '';
-      position: absolute;
-      top: 0;
-      left: 0;
-      width: 100%;
-      height: 4px;
-      background: var(--rainbow);
+    .official-card {{
+      border-top: 2px solid var(--ink);
     }}
-    .card::after {{
-      content: '';
-      position: absolute;
-      left: 0;
-      top: 4px;
-      width: 5px;
-      height: calc(100% - 4px);
-      background: linear-gradient(180deg, #ff66c4 0%, #ffb16e 25%, #fff38f 50%, #7ef7c1 75%, #7ac3ff 100%);
+    h2 {{
+      margin: 0 0 14px;
+      padding: 0 0 8px 10px;
+      border-left: 3px solid var(--accent-dark);
+      border-bottom: 1px solid var(--border-soft);
+      color: var(--ink);
+      font-size: 1.08rem;
+      font-weight: 650;
+      letter-spacing: 0.01em;
     }}
-    .card h3 {{ margin-top: 2px; position: relative; z-index: 1; }}
-    code {{ background: #f1f5f9; padding: 2px 6px; border-radius: 4px; font-size: 0.95rem; }}
-    a {{ color: #5b4bff; text-underline-offset: 2px; }}
-    ul {{ margin: 8px 0 0; padding-left: 20px; }}
-    p {{ line-height: 1.7; }}
-    .main-title {{ margin: 0 0 12px; display: block; }}
+    .main-title {{ margin: 0 0 14px; display: block; }}
+    .card h3 {{
+      margin: 2px 0 8px;
+      font-size: 0.98rem;
+      font-weight: 600;
+      color: var(--ink);
+    }}
+    .official-grid {{
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 16px;
+    }}
+    .official-panel {{
+      border: 1px solid var(--border-soft);
+      border-radius: 5px;
+      background: #fbfcfd;
+      padding: 14px 16px;
+      min-width: 0;
+    }}
+    .official-panel-head {{
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      padding-bottom: 8px;
+      margin-bottom: 10px;
+      border-bottom: 1px solid var(--border);
+    }}
+    .official-panel-name {{
+      font-family: var(--mono);
+      font-size: 0.8rem;
+      font-weight: 700;
+      color: var(--ink);
+      letter-spacing: 0.02em;
+    }}
+    .official-source-link {{
+      font-family: var(--mono);
+      font-size: 0.74rem;
+      color: var(--accent);
+      text-decoration: none;
+    }}
+    .official-source-link:hover {{ text-decoration: underline; }}
+    .official-list {{
+      list-style: none;
+      margin: 0;
+      padding: 0;
+      display: grid;
+      gap: 10px;
+    }}
+    .official-item {{
+      display: grid;
+      grid-template-columns: 28px minmax(0, 1fr);
+      gap: 10px;
+      padding-bottom: 10px;
+      border-bottom: 1px dashed var(--border-soft);
+    }}
+    .official-item:last-child {{ padding-bottom: 0; border-bottom: none; }}
+    .official-idx {{
+      font-family: var(--mono);
+      font-size: 0.78rem;
+      font-weight: 700;
+      color: var(--subtle);
+      padding-top: 2px;
+      font-variant-numeric: tabular-nums;
+    }}
+    .official-meta {{
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      margin-bottom: 3px;
+      flex-wrap: wrap;
+    }}
+    .mono-date {{
+      font-family: var(--mono);
+      font-size: 0.74rem;
+      color: var(--subtle);
+      font-variant-numeric: tabular-nums;
+    }}
+    .tag {{
+      font-family: var(--mono);
+      font-size: 0.68rem;
+      padding: 1px 6px;
+      border-radius: 3px;
+      border: 1px solid transparent;
+      font-weight: 600;
+    }}
+    .badge-openai {{
+      background: #eff6ff;
+      color: #1e3a8a;
+      border-color: #bfdbfe;
+    }}
+    .badge-claude {{
+      background: #f1f5f9;
+      color: #334155;
+      border-color: #cbd5e1;
+    }}
+    .official-title {{
+      display: block;
+      font-weight: 600;
+      font-size: 0.93rem;
+      color: var(--ink);
+      text-decoration: none;
+      line-height: 1.45;
+    }}
+    .official-title:hover {{ color: var(--accent); text-decoration: underline; }}
+    .official-summary {{
+      margin: 4px 0 0;
+      font-size: 0.82rem;
+      color: var(--ink-secondary);
+      line-height: 1.5;
+    }}
+    .official-empty {{
+      font-size: 0.84rem;
+      color: var(--subtle);
+      padding: 6px 0;
+    }}
+    code {{
+      font-family: var(--mono);
+      background: var(--surface-muted);
+      color: var(--ink);
+      padding: 1px 5px;
+      border-radius: 3px;
+      border: 1px solid var(--border-soft);
+      font-size: 0.85em;
+    }}
+    a {{ color: var(--accent); text-decoration: none; }}
+    a:hover {{ text-decoration: underline; }}
+    .radar-launch {{
+      display: inline-flex;
+      align-items: center;
+      padding: 7px 14px;
+      border-radius: 4px;
+      color: #f8fafc;
+      background: var(--ink);
+      border: 1px solid var(--ink);
+      font-family: var(--mono);
+      font-size: 0.8rem;
+      font-weight: 600;
+      text-decoration: none;
+    }}
+    .radar-launch:hover {{
+      background: var(--accent-dark);
+      border-color: var(--accent-dark);
+      text-decoration: none;
+    }}
+    ul {{ margin: 6px 0 0; padding-left: 18px; color: var(--ink-secondary); }}
+    li {{ margin: 4px 0; }}
+    p {{ margin: 6px 0; color: var(--ink-secondary); line-height: 1.65; }}
     .tech-wrap {{ display: grid; gap: 12px; }}
-    .report-table-wrap {{ margin-top: 14px; overflow-x: auto; }}
+    .report-table-wrap {{ margin-top: 12px; overflow-x: auto; }}
     .report-table {{
       width: 100%;
       border-collapse: collapse;
-      font-size: 0.92rem;
-      background: rgba(255, 255, 255, 0.92);
-      border-radius: 10px;
-      overflow: hidden;
+      font-size: 0.85rem;
+      background: var(--surface);
+      border-top: 2px solid var(--ink);
+      border-bottom: 1.5px solid var(--ink);
+      font-variant-numeric: tabular-nums;
     }}
     .report-table th,
     .report-table td {{
-      padding: 10px 12px;
-      border-bottom: 1px solid var(--line);
+      padding: 8px 10px;
+      border-bottom: 1px solid var(--border-soft);
       text-align: left;
       vertical-align: top;
+      line-height: 1.5;
     }}
     .report-table th {{
-      background: linear-gradient(90deg, rgba(123, 157, 255, 0.12), rgba(124, 247, 191, 0.12));
-      font-weight: 600;
+      background: var(--surface-muted);
+      color: var(--ink);
+      font-weight: 650;
+      font-size: 0.78rem;
+      letter-spacing: 0.02em;
+      border-bottom: 1px solid #94a3b8;
       white-space: nowrap;
     }}
+    .report-table tbody tr:hover td {{ background: #f8fafc; }}
     .report-table tr:last-child td {{ border-bottom: none; }}
-    @media (max-width: 920px) {{}}
+    @media (max-width: 820px) {{
+      .official-grid {{ grid-template-columns: 1fr; }}
+      .page {{ padding: 14px 12px 32px; }}
+      .card {{ padding: 14px 16px; }}
+    }}
   </style>
 </head>
 <body>
   <div class=\"page\">
   <div class=\"hero\">
+    <div class=\"hero-kicker\">AI Engineering &amp; Research Daily Brief</div>
     <h1>{escape(report.get('title', 'AI 研究日报'))}</h1>
-    <p>执行时间：{escape(report['date'])}（{escape(report['timezone'])}）<br/>数据源：{source}</p>
+    <p>DATE: {escape(report['date'])} ({escape(report['timezone'])})<br/>SOURCES: {source}</p>
   </div>
 
   <div class=\"content\">
@@ -5762,6 +6400,7 @@ def format_markdown(report: Dict) -> str:
     twitter_updates = report.get("twitterUpdates", [])
     broker_reports = report.get("brokerReports", [])
     record_policy = report.get("record_policy")
+    radar = report.get("aiRadar", {}) or {}
 
     lines = [
         f"# {report['title']}",
@@ -5769,6 +6408,40 @@ def format_markdown(report: Dict) -> str:
         f"- 数据源：{' / '.join(source_list) if source_list else 'OpenAI / Anthropic / INFOQ / GitHub / AG-UI / 微信 / Twitter / 券商研报'}",
         "",
     ]
+
+    official_top = report.get("officialTopUpdates") or {}
+    if isinstance(official_top, dict) and (official_top.get("openai") or official_top.get("claude")):
+        lines.extend(["## 01 · OpenAI & Claude 官方最新动态（各 Top 3）", ""])
+        for key, label in (("openai", "OpenAI News"), ("claude", "Claude Resources")):
+            block = official_top.get(key) or {}
+            block_items = [x for x in (block.get("items") or []) if isinstance(x, dict)]
+            lines.append(f"### {label}（{block.get('sourceUrl', '')}）")
+            if block_items:
+                for idx, item in enumerate(block_items[:3], start=1):
+                    lines.append(
+                        f"{idx}. [{item.get('date') or item.get('time') or '-'}] "
+                        f"[{item.get('title', '')}]({item.get('link', '')})（{item.get('category', '')}）"
+                    )
+            else:
+                lines.append("- 本轮未抓取到有效条目。")
+            lines.append("")
+
+    radar_signals = radar.get("topSignals", []) if isinstance(radar, dict) else []
+    if radar_signals:
+        lines.extend(["## 今日 AI 雷达", "", str(radar.get("summary", "")), ""])
+        lines.extend(_render_markdown_table(
+            ["排名", "关键变化", "类型", "状态", "影响分", "为什么重要", "来源"],
+            [[
+                idx,
+                item.get("title", ""),
+                item.get("signalType", ""),
+                "首次出现" if item.get("status") == "new" else "持续升温",
+                item.get("score", ""),
+                item.get("whyItMatters", ""),
+                f"[来源]({item.get('sourceUrl', '')})" if item.get("sourceUrl") else item.get("sourceLabel", ""),
+            ] for idx, item in enumerate(radar_signals, start=1)],
+        ))
+        lines.append("")
 
     if isinstance(deep_dive, dict) and deep_dive.get("repo"):
         lines.extend(["## GitHub 高增长项目深度解读", ""])
@@ -6434,6 +7107,123 @@ def archive_daily_brief_files(reference_dt: datetime) -> Dict[str, object]:
     }
 
 
+def build_feishu_ai_radar(report: Dict[str, object], public_url: str) -> str:
+    radar = report.get("aiRadar") or {}
+    if not isinstance(radar, dict):
+        return ""
+    signals = [item for item in radar.get("topSignals", []) if isinstance(item, dict)]
+    if not signals:
+        return ""
+
+    date_text = str(report.get("date") or radar.get("date") or "今日")
+    stats = radar.get("stats") if isinstance(radar.get("stats"), dict) else {}
+    lines = [
+        f"**AI 雷达｜{date_text}**",
+        "",
+        str(radar.get("summary") or "聚合今日高价值 AI 信号，并按影响力、新颖度、内容深度与趋势强度排序。"),
+        "",
+    ]
+    if stats:
+        lines.extend([
+            "信号概览："
+            f"扫描 {stats.get('scanned', stats.get('total', len(signals)))} 条｜"
+            f"重点 {stats.get('highPriority', stats.get('critical', len(signals)))} 条",
+            "",
+        ])
+
+    for index, signal in enumerate(signals[:10], 1):
+        title = str(signal.get("title") or "未命名信号")
+        signal_type = str(signal.get("type") or signal.get("category") or "AI 动态")
+        score = signal.get("score", "-")
+        source_org = str(signal.get("sourceOrg") or signal.get("source") or "未知来源")
+        published = str(signal.get("published") or signal.get("publishedAt") or "时间未标注")
+        summary = str(signal.get("summary") or signal.get("description") or "暂无摘要")
+        why = str(signal.get("whyItMatters") or signal.get("value") or "")
+        source_url = str(signal.get("sourceUrl") or signal.get("url") or "").strip()
+        lines.extend([
+            f"**{index}. {title}**",
+            f"类型：{signal_type}｜雷达分：{score}｜来源：{source_org}｜时间：{published}",
+            f"发生了什么：{summary}",
+        ])
+        if why:
+            lines.append(f"为什么重要：{why}")
+        dimensions = []
+        for label, key in (("影响", "impactScore"), ("新颖", "noveltyScore"), ("深度", "depthScore"), ("趋势", "trendScore")):
+            value = signal.get(key)
+            if value is not None:
+                dimensions.append(f"{label} {value}")
+        if dimensions:
+            lines.append("评估：" + "｜".join(dimensions))
+        if source_url.startswith(("http://", "https://")):
+            lines.append(f"[追溯源头]({source_url})")
+        lines.append("")
+
+    themes = radar.get("themes") or radar.get("themeSectors") or []
+    theme_names = []
+    for theme in themes[:8]:
+        name = (theme.get("name") or theme.get("title") or theme.get("theme")) if isinstance(theme, dict) else theme
+        if name:
+            theme_names.append(str(name))
+    if theme_names:
+        lines.extend(["**重点主题**", "、".join(theme_names), ""])
+    if public_url:
+        lines.extend(["**动态页面**", f"[打开完整 AI 雷达]({public_url})"])
+    return "\n".join(lines)[:12000]
+
+
+def send_feishu_ai_radar(report: Dict[str, object], email_result: Dict[str, object]) -> Dict[str, object]:
+    if not FEISHU_ENABLED:
+        return {"status": "skip", "reason": "DAILY_AI_BRIEF_FEISHU_ENABLED 未开启"}
+    if email_result.get("status") != "sent":
+        return {"status": "skip", "reason": "邮件未成功发送，跳过飞书雷达"}
+    if not FEISHU_CHAT_ID:
+        return {"status": "skip", "reason": "未配置 DAILY_AI_BRIEF_FEISHU_CHAT_ID"}
+    agent_bin = Path(FEISHU_AGENT_BIN)
+    if not agent_bin.exists():
+        return {"status": "skip", "reason": f"feishu-agent 不存在：{agent_bin}"}
+    markdown = build_feishu_ai_radar(report, AI_RADAR_PUBLIC_URL)
+    if not markdown:
+        return {"status": "skip", "reason": "AI 雷达内容为空"}
+    date_text = str(report.get("date", "") or datetime.now().date().isoformat())
+    idempotency_key = f"daily-ai-radar-feishu-{date_text}"
+    try:
+        proc = subprocess.run(
+            [
+                str(agent_bin),
+                "send",
+                "--chat-id",
+                FEISHU_CHAT_ID,
+                "--markdown",
+                markdown,
+                "--idempotency-key",
+                idempotency_key,
+            ],
+            cwd=str(Path(__file__).resolve().parent),
+            capture_output=True,
+            text=True,
+            timeout=FEISHU_TIMEOUT_SECONDS,
+        )
+        stdout = (proc.stdout or "").strip()
+        stderr = (proc.stderr or "").strip()
+        if proc.returncode == 0:
+            message_id = ""
+            try:
+                payload = json.loads(stdout)
+                message_id = str((payload.get("data") or {}).get("message_id", "") or "")
+            except Exception:
+                pass
+            return {
+                "status": "sent",
+                "chat_id": FEISHU_CHAT_ID,
+                "message_id": message_id,
+                "idempotency_key": idempotency_key,
+                "public_url": AI_RADAR_PUBLIC_URL,
+            }
+        return {"status": "error", "reason": stderr or stdout or f"exit={proc.returncode}"}
+    except Exception as exc:
+        return {"status": "error", "reason": str(exc)}
+
+
 def run() -> Dict:
     started_at = time.monotonic()
     previous_timeout_handler = _install_runtime_timeout()
@@ -6467,6 +7257,7 @@ def run() -> Dict:
             generated_reports.append(report)
 
         purge = prune_history(history)
+        history = purge["history"]
         policy = {
             "retain_last": MAX_RECORDS,
             "removed_old": purge["removed"],
@@ -6559,11 +7350,13 @@ def run() -> Dict:
                     "email_config": _email_config_snapshot(),
                 }
         feishu_result = send_feishu_ai_brief(sent_report, str(out_html_file), email_result)
+        feishu_radar_result = send_feishu_ai_radar(sent_report, email_result)
         return {
             "markdown": sent_md,
             "html": sent_html,
             "email": email_result,
             "feishu": feishu_result,
+            "feishu_radar": feishu_radar_result,
             "state_file": str(STATE_FILE),
             "output_file": str(out_html_file),
             "output_html_file": str(out_html_file),
@@ -6629,6 +7422,13 @@ if __name__ == "__main__":
             print(f"FEISHU: skip -> {feishu.get('reason')}")
         else:
             print(f"FEISHU: error -> {feishu.get('reason')}")
+        feishu_radar = r.get("feishu_radar", {})
+        if feishu_radar.get("status") == "sent":
+            print(f"FEISHU_RADAR: sent -> {feishu_radar.get('message_id')}")
+        elif feishu_radar.get("status") == "skip":
+            print(f"FEISHU_RADAR: skip -> {feishu_radar.get('reason')}")
+        else:
+            print(f"FEISHU_RADAR: error -> {feishu_radar.get('reason')}")
         if r.get("timed_out"):
             print(f"TIMEOUT: {r.get('timeout_reason')} ({r.get('timeout_seconds')}s)")
         if isinstance(r.get("inspection_text"), str):
