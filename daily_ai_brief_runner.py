@@ -135,6 +135,9 @@ SOURCE_URLS = {
     "openai_blog_rss": "https://openai.com/blog/rss.xml",
     "openai_rss": "https://openai.com/feed/",
     "claude_resources": "https://claude.com/resources",
+    "anthropic_research": "https://www.anthropic.com/research",
+    "anthropic_institute": "https://www.anthropic.com/institute",
+    "anthropic_engineering": "https://www.anthropic.com/engineering",
     "anthropic_news": "https://www.anthropic.com/news",
     "anthropic_managed_agents": "https://www.anthropic.com/engineering/managed-agents",
     "anthropic_rss": "https://www.anthropic.com/rss.xml",
@@ -2213,6 +2216,21 @@ def _collect_priority_channel_articles(
     return out
 
 
+def _is_official_claude_or_anthropic_url(href: str, title: str = "") -> bool:
+    low = (href or "").lower()
+    if low.startswith("https://claude.com/blog/"):
+        return True
+    if low.startswith("https://claude.dev/blog/"):
+        return True
+    if low.startswith("https://www.anthropic.com/research/") and "/research/team/" not in low:
+        return True
+    if low.startswith("https://www.anthropic.com/institute/"):
+        return True
+    if low.startswith("https://www.anthropic.com/engineering/"):
+        return True
+    return False
+
+
 def parse_claude_blog_recent_week() -> List[Dict[str, str]]:
     conf = next((x for x in PRIORITY_CHANNELS if x["key"] == "claude_blog"), None)
     if not conf:
@@ -2221,7 +2239,7 @@ def parse_claude_blog_recent_week() -> List[Dict[str, str]]:
         source_name=conf["source"],
         source_url=SOURCE_URLS["claude_blog"],
         max_items=conf.get("max_items", 6),
-        is_candidate=lambda href, title: "/blog/" in href.lower() and href.lower().startswith("https://claude.com/"),
+        is_candidate=_is_official_claude_or_anthropic_url,
     )
     if articles:
         return articles
@@ -2703,7 +2721,7 @@ def collect_openai_news_top3(limit: int = 3) -> List[Dict[str, str]]:
     items: List[Dict[str, str]] = []
     seen_links: set[str] = set()
     category_pat = re.compile(
-        r"\s*(研究|工程|發佈|发布|產品|产品|公司|安全|智能時代|智能时代|全球事務|全球事务)\s*\d{4}\s*年\s*\d{1,2}\s*月\s*\d{1,2}\s*日.*$"
+        r"\s*(研究|工程|發佈|发布|產品|产品|公司|安全|科學|科学|智能時代|智能时代|全球事務|全球事务)\s*\d{4}\s*年\s*\d{1,2}\s*月\s*\d{1,2}\s*日.*$"
     )
     date_tail_pat = re.compile(r"\s*\d{4}\s*年\s*\d{1,2}\s*月\s*\d{1,2}\s*日.*$")
 
@@ -2898,9 +2916,176 @@ def collect_claude_resources_top3(limit: int = 3) -> List[Dict[str, str]]:
     return items[:limit]
 
 
+def _extract_anthropic_article_meta(article_url: str, timeout: int = 10) -> tuple[str, str]:
+    page_html = fetch_url(article_url, timeout=timeout)
+    if not page_html or page_html.startswith("__ERROR__"):
+        return "", ""
+    iso_date = ""
+    dm = re.search(r'"datePublished"\s*:\s*"([^"]+)"', page_html) or re.search(
+        r'property=["\']article:published_time["\'][^>]*content=["\']([^"\']+)["\']',
+        page_html,
+        flags=re.I,
+    )
+    if dm:
+        raw_dt = dm.group(1).strip()
+        ymd = re.match(r"^(\d{4}-\d{2}-\d{2})", raw_dt)
+        if ymd:
+            iso_date = ymd.group(1)
+        else:
+            parsed_dt = _parse_time(raw_dt)
+            if parsed_dt:
+                iso_date = parsed_dt.date().isoformat()
+    if not iso_date:
+        iso_date = _parse_en_date_str(_strip_html_spaced(page_html[:12000]))
+    desc = ""
+    desc_m = re.search(
+        r'<meta[^>]+(?:name|property)=["\'](?:description|og:description)["\'][^>]*content=["\']([^"\']+)["\']',
+        page_html,
+        flags=re.I,
+    )
+    if desc_m:
+        desc = _strip_html_spaced(desc_m.group(1))
+        if len(desc) > 180:
+            desc = desc[:180].rsplit(" ", 1)[0].rstrip(" ,;:-") + "…"
+    return iso_date, desc
+
+
+def _parse_anthropic_research_listing(
+    html_text: str,
+    base_url: str,
+    order_offset: int = 0,
+) -> List[tuple[int, Dict[str, str]]]:
+    skip_ctas = {"read more", "learn more", "see more", "view all"}
+    prefix_date_pat = re.compile(
+        r"^(?:Article|Research|Report|Blog|Guide|Paper)?\s*"
+        r"((?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)[a-z]*\.?\s+\d{1,2},\s*\d{4})\s+(.*)$",
+        flags=re.I,
+    )
+    results: List[tuple[int, Dict[str, str]]] = []
+    for idx, m in enumerate(re.finditer(r'<a[^>]+href=["\']([^"\']+)["\'][^>]*>(.*?)</a>', html_text, flags=re.I | re.S)):
+        href = unescape(m.group(1)).strip()
+        if not href or href.startswith("#"):
+            continue
+        full_link = urljoin(base_url, href).split("?")[0].split("#")[0]
+        low = full_link.lower().rstrip("/")
+        category = ""
+        if low.startswith("https://www.anthropic.com/institute/") and low != "https://www.anthropic.com/institute":
+            category = "Institute"
+        elif (
+            low.startswith("https://www.anthropic.com/research/")
+            and low != "https://www.anthropic.com/research"
+            and "/research/team/" not in low
+        ):
+            category = "Research"
+        elif low.startswith("https://www.anthropic.com/engineering/") and low != "https://www.anthropic.com/engineering":
+            category = "Engineering"
+        elif low.startswith("https://claude.dev/blog/") and low != "https://claude.dev/blog":
+            category = "Claude Dev"
+        else:
+            continue
+
+        inner_html = m.group(2)
+        raw_text = _strip_html_spaced(inner_html)
+        if not raw_text or len(raw_text) < 10 or raw_text.lower() in skip_ctas:
+            continue
+
+        iso_date = _parse_en_date_str(raw_text)
+        h_match = re.search(r"<h[234][^>]*>(.*?)</h[234]>", inner_html, flags=re.I | re.S)
+        p_match = re.search(r"<p[^>]*>(.*?)</p>", inner_html, flags=re.I | re.S)
+        summary = ""
+        if h_match:
+            title = _strip_html_spaced(h_match.group(1))
+            if p_match:
+                summary = _strip_html_spaced(p_match.group(1))
+        else:
+            dm = prefix_date_pat.match(raw_text)
+            if dm:
+                iso_date = iso_date or _parse_en_date_str(dm.group(1))
+                title = dm.group(2).strip()
+            else:
+                title = raw_text
+            if p_match:
+                summary = _strip_html_spaced(p_match.group(1))
+        if not title or len(title) < 8 or title.lower() in skip_ctas:
+            continue
+        if len(summary) > 180:
+            summary = summary[:180].rsplit(" ", 1)[0].rstrip(" ,;:-") + "…"
+
+        results.append(
+            (
+                order_offset + idx,
+                {
+                    "title": title,
+                    "category": category,
+                    "date": iso_date,
+                    "time": iso_date,
+                    "link": full_link,
+                    "source": "Anthropic Research / Institute",
+                    "summary": summary,
+                },
+            )
+        )
+    return results
+
+
+def collect_anthropic_research_top3(limit: int = 3) -> List[Dict[str, str]]:
+    """Fetch latest deep research, institute & engineering posts from Anthropic / Claude Dev."""
+    listing_sources = [
+        ("anthropic_research", SOURCE_URLS["anthropic_research"]),
+        ("anthropic_institute", SOURCE_URLS["anthropic_institute"]),
+        ("anthropic_engineering", SOURCE_URLS["anthropic_engineering"]),
+        ("claude_blog", SOURCE_URLS["claude_blog"]),
+    ]
+    by_link: Dict[str, tuple[int, Dict[str, str]]] = {}
+    order_offset = 0
+    for _key, src_url in listing_sources:
+        html_text = fetch_url(src_url, timeout=15)
+        if not html_text or html_text.startswith("__ERROR__"):
+            order_offset += 1000
+            continue
+        for ord_idx, entry in _parse_anthropic_research_listing(html_text, src_url, order_offset=order_offset):
+            norm = entry["link"].rstrip("/").lower()
+            prev = by_link.get(norm)
+            if prev is None:
+                by_link[norm] = (ord_idx, entry)
+            else:
+                prev_ord, prev_entry = prev
+                if not prev_entry.get("date") and entry.get("date"):
+                    prev_entry["date"] = entry["date"]
+                    prev_entry["time"] = entry["date"]
+                if not prev_entry.get("summary") and entry.get("summary"):
+                    prev_entry["summary"] = entry["summary"]
+                by_link[norm] = (prev_ord, prev_entry)
+        order_offset += 1000
+
+    candidates = list(by_link.values())
+    # Prioritize /institute/ and top /research/ entries when enriching undated items (max 6 fetches).
+    undated = [
+        pair
+        for pair in candidates
+        if not pair[1].get("date")
+    ]
+    undated.sort(key=lambda pair: (0 if pair[1].get("category") == "Institute" else 1 if pair[1].get("category") == "Research" else 2, pair[0]))
+    for _ord_idx, entry in undated[:6]:
+        iso_date, meta_desc = _extract_anthropic_article_meta(entry["link"], timeout=10)
+        if iso_date:
+            entry["date"] = iso_date
+            entry["time"] = iso_date
+        if not entry.get("summary") and meta_desc:
+            entry["summary"] = meta_desc
+
+    for _ord_idx, entry in candidates:
+        if not entry.get("summary"):
+            entry["summary"] = f"Anthropic {entry.get('category', 'Research')} 最新发布。"
+
+    candidates.sort(key=lambda pair: (pair[1].get("date") or "0000-00-00", -pair[0]), reverse=True)
+    return [entry for _ord_idx, entry in candidates[:limit]]
+
+
 def collect_official_top_updates(limit: int = 3) -> Dict[str, object]:
     openai_items = collect_openai_news_top3(limit=limit)
     claude_items = collect_claude_resources_top3(limit=limit)
+    anthropic_research_items = collect_anthropic_research_top3(limit=limit)
     return {
         "openai": {
             "name": "OpenAI 官方最新动态（Top 3）",
@@ -2913,6 +3098,12 @@ def collect_official_top_updates(limit: int = 3) -> Dict[str, object]:
             "sourceLabel": "Claude Resources",
             "sourceUrl": SOURCE_URLS["claude_resources"],
             "items": claude_items,
+        },
+        "anthropic_research": {
+            "name": "Anthropic Research / Institute（Top 3）",
+            "sourceLabel": "Anthropic Research & Institute",
+            "sourceUrl": SOURCE_URLS["anthropic_research"],
+            "items": anthropic_research_items,
         },
     }
 
@@ -4808,7 +4999,11 @@ def build_feishu_ai_brief(report: Dict[str, object], output_file: str, email_res
 
     official_top = report.get("officialTopUpdates") or {}
     if isinstance(official_top, dict):
-        for key, label in (("openai", "OpenAI 官方最新（Top 3）"), ("claude", "Claude 官方最新（Top 3）")):
+        for key, label in (
+            ("openai", "OpenAI 官方最新（Top 3）"),
+            ("claude", "Claude 官方最新（Top 3）"),
+            ("anthropic_research", "Anthropic Research & Institute（Top 3）"),
+        ):
             block = official_top.get(key) or {}
             block_items = [x for x in (block.get("items") or []) if isinstance(x, dict)]
             if block_items:
@@ -5098,7 +5293,7 @@ def build_today_report(as_of: datetime | None = None, history: List[Dict] | None
     openai = parse_openai_rss()
     priority_channels = collect_priority_channel_highlights()
     priority_raw: List[Dict[str, str]] = []
-    for key in ("openai", "claude"):
+    for key in ("openai", "claude", "anthropic_research"):
         block = official_top_updates.get(key) or {}
         for article in block.get("items", []):
             if not isinstance(article, dict):
@@ -5128,9 +5323,20 @@ def build_today_report(as_of: datetime | None = None, history: List[Dict] | None
 
     anthropic_pages = parse_anthropic_pages()
     anthropic_rss = parse_anthropic_rss()
+    anthropic_research_items = [
+        {
+            "title": str(item.get("title", "")),
+            "source": str(item.get("source") or "Anthropic Research / Institute"),
+            "link": str(item.get("link", "")),
+            "time": str(item.get("date") or item.get("time") or ""),
+            "raw": str(item.get("summary", "")),
+        }
+        for item in ((official_top_updates.get("anthropic_research") or {}).get("items") or [])
+        if isinstance(item, dict)
+    ]
     anthropic: List[Dict[str, str]] = []
     seen_anthropic_links: set[str] = set()
-    for item in [*anthropic_rss, *anthropic_pages]:
+    for item in [*anthropic_research_items, *anthropic_rss, *anthropic_pages]:
         norm_link = str(item.get("link", "")).strip().rstrip("/")
         if norm_link and norm_link in seen_anthropic_links:
             continue
@@ -5229,6 +5435,8 @@ def build_today_report(as_of: datetime | None = None, history: List[Dict] | None
         source_channels.append("OpenAI 官方新闻")
     if (official_top_updates.get("claude") or {}).get("items"):
         source_channels.append("Claude 官方资源")
+    if (official_top_updates.get("anthropic_research") or {}).get("items"):
+        source_channels.append("Anthropic Research / Institute")
     source_channels += [
         x for x in ["Claude 官方博文", "OpenAI Research"] if any(x == p["source"] for p in priority_channels)
     ]
@@ -5880,11 +6088,14 @@ def format_html(report: Dict) -> str:
 
     sections = []
     official_top = report.get("officialTopUpdates") or {}
-    if isinstance(official_top, dict) and (official_top.get("openai") or official_top.get("claude")):
+    if isinstance(official_top, dict) and (
+        official_top.get("openai") or official_top.get("claude") or official_top.get("anthropic_research")
+    ):
         panel_html_list = []
         for key, default_label, default_url, badge_cls in (
             ("openai", "OpenAI News", SOURCE_URLS["openai_news"], "badge-openai"),
             ("claude", "Claude Resources", SOURCE_URLS["claude_resources"], "badge-claude"),
+            ("anthropic_research", "Anthropic Research & Institute", SOURCE_URLS["anthropic_research"], "badge-anthropic"),
         ):
             block = official_top.get(key) or {}
             block_url = escape(str(block.get("sourceUrl") or default_url))
@@ -5924,7 +6135,7 @@ def format_html(report: Dict) -> str:
             )
         sections.append(
             "<section class='card official-card'>"
-            "<h2 class='main-title'>01 · OpenAI &amp; Claude 官方最新动态</h2>"
+            "<h2 class='main-title'>01 · OpenAI &amp; Anthropic / Claude 官方最新动态</h2>"
             "<div class='official-grid'>"
             + "".join(panel_html_list)
             + "</div></section>"
@@ -6152,7 +6363,7 @@ def format_html(report: Dict) -> str:
     }}
     .official-grid {{
       display: grid;
-      grid-template-columns: repeat(2, minmax(0, 1fr));
+      grid-template-columns: repeat(3, minmax(0, 1fr));
       gap: 16px;
     }}
     .official-panel {{
@@ -6238,6 +6449,11 @@ def format_html(report: Dict) -> str:
       color: #334155;
       border-color: #cbd5e1;
     }}
+    .badge-anthropic {{
+      background: #eef2ff;
+      color: #312e81;
+      border-color: #c7d2fe;
+    }}
     .official-title {{
       display: block;
       font-weight: 600;
@@ -6320,7 +6536,10 @@ def format_html(report: Dict) -> str:
     }}
     .report-table tbody tr:hover td {{ background: #f8fafc; }}
     .report-table tr:last-child td {{ border-bottom: none; }}
-    @media (max-width: 820px) {{
+    @media (max-width: 1020px) {{
+      .official-grid {{ grid-template-columns: repeat(2, minmax(0, 1fr)); }}
+    }}
+    @media (max-width: 760px) {{
       .official-grid {{ grid-template-columns: 1fr; }}
       .page {{ padding: 14px 12px 32px; }}
       .card {{ padding: 14px 16px; }}
@@ -6410,9 +6629,15 @@ def format_markdown(report: Dict) -> str:
     ]
 
     official_top = report.get("officialTopUpdates") or {}
-    if isinstance(official_top, dict) and (official_top.get("openai") or official_top.get("claude")):
-        lines.extend(["## 01 · OpenAI & Claude 官方最新动态（各 Top 3）", ""])
-        for key, label in (("openai", "OpenAI News"), ("claude", "Claude Resources")):
+    if isinstance(official_top, dict) and (
+        official_top.get("openai") or official_top.get("claude") or official_top.get("anthropic_research")
+    ):
+        lines.extend(["## 01 · OpenAI & Anthropic / Claude 官方最新动态（各 Top 3）", ""])
+        for key, label in (
+            ("openai", "OpenAI News"),
+            ("claude", "Claude Resources"),
+            ("anthropic_research", "Anthropic Research & Institute"),
+        ):
             block = official_top.get(key) or {}
             block_items = [x for x in (block.get("items") or []) if isinstance(x, dict)]
             lines.append(f"### {label}（{block.get('sourceUrl', '')}）")
